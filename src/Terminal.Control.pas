@@ -71,6 +71,7 @@ type
 
     function GetSSHClient: TnbSSHClient;
     procedure SetSSHClient(const Value: TnbSSHClient);
+    procedure ResetSession;
     procedure HandleSSHConnected(Sender: TObject);
     procedure HandleSSHError(Sender: TObject; const ErrorMessage: string);
     procedure HandleSSHReadData(Sender: TObject; const Data: string);
@@ -1526,6 +1527,7 @@ begin
     FLocalSession.OnError := HandleLocalError;
   end;
   UpdateTerminalSize(False);
+  ResetSession;
   Clear;
   FLocalSession.Start(Executable, Arguments, Directory, Cols, Rows);
   OnData := FLocalSession.SendText;
@@ -1553,8 +1555,29 @@ begin
   inherited Notification(AComponent, Operation);
 end;
 
+procedure TnbTerminalControl.ResetSession;
+begin
+  FParser.Reset;
+  FBuffer.ResetSession;
+  FSelectionAutoScrollTimer.Enabled := False;
+  FSelectionAutoScrollDirection := 0;
+  FIsSelecting := False;
+  FHasSelectionStart := False;
+  FSelectionDragStarted := False;
+  FClearSelectionOnNextAction := False;
+  FSelectionProtectedUntilTick := 0;
+  FSuppressNextRightMouseUp := False;
+  FLastClickTick := 0;
+  FScrollBarDragging := False;
+  FActiveMouseButton := -1;
+  FPendingHostCols := 0;
+  FPendingHostRows := 0;
+  FNeedRedraw := True;
+end;
+
 procedure TnbTerminalControl.HandleSSHConnected(Sender: TObject);
 begin
+  ResetSession;
   SetFocus;
   (* Передаём актуальный размер - на случай если форма успела
      отресайзиться пока шёл коннект *)

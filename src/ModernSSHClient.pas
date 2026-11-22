@@ -71,10 +71,10 @@ type
     function VerifyHostKey(out ErrorMsg: string): Boolean;
     procedure ProcessIncoming(const Bytes: TBytes; ByteCount: Integer;
       AStdErr: Boolean = False);
-    procedure ProcessOutgoing;
     function ValidateKey(out ErrorMsg: string): Boolean;
     function GetLibLastError: string;
   protected
+    procedure ProcessOutgoing;
     procedure Execute; override;
     procedure DoTerminate; override;
   public
@@ -491,16 +491,16 @@ begin
             WriteTimeoutMs := 10000;
           while (TotalSent < Length(Bytes)) and not Terminated do
           begin
+            if TThread.GetTickCount64 - WriteStartTick >= WriteTimeoutMs then
+            begin
+              FOwner.FErrorMessage := 'SSH write timed out';
+              Terminate;
+              Exit;
+            end;
             WriteLen := ssh2_channel_write_ex(FChannel, 0,
               PAnsiChar(@Bytes[0]) + TotalSent, Length(Bytes) - TotalSent);
-            if WriteLen = LIBSSH2_ERROR_EAGAIN then
+            if (WriteLen = 0) or (WriteLen = LIBSSH2_ERROR_EAGAIN) then
             begin
-              if TThread.GetTickCount64 - WriteStartTick >= WriteTimeoutMs then
-              begin
-                FOwner.FErrorMessage := 'SSH write timed out';
-                Terminate;
-                Exit;
-              end;
               Sleep(5);
               Continue;
             end;

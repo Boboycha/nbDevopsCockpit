@@ -296,24 +296,74 @@ end;
 function TnbLocalTerminalSession.Decode(const Bytes: TBytes; Final: Boolean): string;
 var
   Combined: TBytes;
-  Cut, Lead, Expected: Integer;
-  B: Byte;
+  I, J, Count, Needed, Written: Integer;
+  Code: Cardinal;
+  B, Next: Byte;
+  Valid: Boolean;
 begin
+  // PTYs carry arbitrary bytes. Invalid UTF8 is display data, not a UI error.
+  // Retain only a valid incomplete prefix between reads (at most 3 bytes).
   Combined := FTail + Bytes;
-  Cut := Length(Combined);
-  if not Final and (Cut > 0) then
+  FTail := nil;
+  Count := Length(Combined);
+  SetLength(Result, Count);
+  Written := 0;
+  I := 0;
+  while I < Count do
   begin
-    Lead := Cut - 1;
-    while (Lead > 0) and ((Combined[Lead] and $C0) = $80) do Dec(Lead);
-    B := Combined[Lead];
-    Expected := 1;
-    if (B >= $C2) and (B <= $DF) then Expected := 2
-    else if (B >= $E0) and (B <= $EF) then Expected := 3
-    else if (B >= $F0) and (B <= $F4) then Expected := 4;
-    if Cut - Lead < Expected then Cut := Lead;
+    B := Combined[I];
+    Needed := 0;
+    Code := 0;
+    if B < $80 then begin Needed := 1; Code := B; end
+    else if (B >= $C2) and (B <= $DF) then begin Needed := 2; Code := B and $1F; end
+    else if (B >= $E0) and (B <= $EF) then begin Needed := 3; Code := B and $0F; end
+    else if (B >= $F0) and (B <= $F4) then begin Needed := 4; Code := B and $07; end;
+    J := 1;
+    Valid := Needed <> 0;
+    while Valid and (J < Needed) do
+    begin
+      if I + J >= Count then
+      begin
+        if not Final then
+        begin
+          FTail := Copy(Combined, I, Count - I);
+          SetLength(Result, Written);
+          Exit;
+        end;
+        Valid := False;
+        Break;
+      end;
+      Next := Combined[I + J];
+      Valid := (Next >= $80) and (Next <= $BF);
+      if J = 1 then
+        Valid := Valid and not (
+          ((B = $E0) and (Next < $A0)) or
+          ((B = $ED) and (Next > $9F)) or
+          ((B = $F0) and (Next < $90)) or
+          ((B = $F4) and (Next > $8F)));
+      if not Valid then Break;
+      Code := (Code shl 6) or (Next and $3F);
+      Inc(J);
+    end;
+    if not Valid then
+    begin
+      Inc(Written);
+      Result[Written] := #$FFFD;
+      Inc(I, J);
+      Continue;
+    end;
+    Inc(I, Needed);
+    if Code > $FFFF then
+    begin
+      Dec(Code, $10000);
+      Inc(Written);
+      Result[Written] := Char($D800 or (Code shr 10));
+      Code := $DC00 or (Code and $3FF);
+    end;
+    Inc(Written);
+    Result[Written] := Char(Code);
   end;
-  Result := TEncoding.UTF8.GetString(Combined, 0, Cut);
-  FTail := Copy(Combined, Cut, Length(Combined) - Cut);
+  SetLength(Result, Written);
 end;
 
 procedure TnbLocalTerminalSession.Pump;

@@ -1,0 +1,17 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <ProjectGuid>{A8DE0922-5DAD-4B34-864B-D4E8D7BC96A3}</ProjectGuid>
+    <MainSource>LocalTerminalSmoke.dpr</MainSource>
+    <Base>True</Base><Config>Debug</Config><Platform>Win64</Platform>
+    <AppType>Application</AppType><FrameworkType>FMX</FrameworkType>
+    <ProjectVersion>20.5</ProjectVersion>
+    <DCC_Namespace>System;System.Win;Winapi;Xml;Data;Data.Win;FMX</DCC_Namespace>
+    <SYNAPSE_ROOT Condition="'$(SYNAPSE_ROOT)'==''">..\..\third_party\synapse</SYNAPSE_ROOT>
+    <DCC_UnitSearchPath>..\..\src;..\..\third_party\FMXRichMemo;$(SYNAPSE_ROOT);$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+    <DCC_ExeOutput>..\..\bin\LocalTerminalSmoke\$(Platform)</DCC_ExeOutput>
+    <DCC_DcuOutput>..\..\dcu\LocalTerminalSmoke\$(Platform)</DCC_DcuOutput>
+    <BT_BuildType>Debug</BT_BuildType>
+  </PropertyGroup>
+  <ItemGroup><DelphiCompile Include="$(MainSource)"><MainSource>MainSource</MainSource></DelphiCompile></ItemGroup>
+  <Import Project="$(BDS)\Bin\CodeGear.Delphi.Targets" />
+</Project>

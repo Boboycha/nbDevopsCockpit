@@ -76,6 +76,8 @@ begin
       {$ELSE}
       Session.Start('/bin/sh', ['-i']);
       {$ENDIF}
+      for I := 1 to 20 do
+        Session.ResizePTY(80 + I, 15 + I);
       Session.ResizePTY(100, 35);
       {$IFDEF MSWINDOWS}
       Session.SendText('echo LOCAL_PTY_OK' + #13);
@@ -98,6 +100,32 @@ begin
       Require(Pos('35 100', Probe.Text) > 0, 'PTY resize was not applied');
       {$ENDIF}
       Writeln('PASS: interactive input, output, resize, exit status');
+
+      {$IFNDEF MSWINDOWS}
+      Probe.Text := '';
+      Probe.Exited := False;
+      Session.Start('/bin/sh', ['-c',
+        'printf ''\377\300\257\355\240\200\364\220\200\200\342''; sleep 0.1; printf ''\202\254\360\237\230\212''; ' +
+        'read answer; printf ''RECOVERED:%s\n\342\202'' "$answer"']);
+      TThread.Sleep(250); // allow split output before terminal input echo
+      Session.SendText('OK' + #13);
+      Watch := TStopwatch.StartNew;
+      while Session.Running and (Watch.ElapsedMilliseconds < 5000) do
+      begin
+        Session.Pump;
+        TThread.Sleep(5);
+      end;
+      Require(Probe.Exited, 'Malformed output stopped session processing');
+      Require(Pos(#$FFFD, Probe.Text) > 0, 'Missing invalid byte replacement');
+      if Pos(#$20AC, Probe.Text) = 0 then
+        for I := 1 to Length(Probe.Text) do Write(IntToHex(Ord(Probe.Text[I]), 4), ' ');
+      Require(Pos(#$20AC, Probe.Text) > 0, 'Split UTF8 character corrupted');
+      Require(Pos('RECOVERED:OK', Probe.Text) > 0, 'Input after malformed output failed');
+      Require(Pos(#$D83D#$DE0A, Probe.Text) > 0, 'Supplementary Unicode corrupted');
+      Require(Probe.Text[Length(Probe.Text)] = #$FFFD, 'Truncated final sequence lost');
+      Writeln('PASS: malformed and split UTF8 output, continued input');
+      {$ENDIF}
+
 
       for I := 1 to 5 do
       begin

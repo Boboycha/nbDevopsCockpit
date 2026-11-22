@@ -87,6 +87,7 @@ type
     constructor Create(AWidth, AHeight: Integer; ATheme: TTerminalTheme);
     destructor Destroy; override;
     procedure Clear;
+    procedure ResetSession;
     procedure ClearLine(Y: Integer; Mode: Integer = 2);
 
     // ПРИНИМАЕТ STRING
@@ -563,6 +564,46 @@ begin
   FScrollTop := 0;
   FScrollBottom := FHeight - 1;
   SetAllDirty;
+end;
+
+procedure TTerminalBuffer.ResetSession;
+var
+  I, J, LastUsed: Integer;
+  Cmd: TAnsiCommand;
+begin
+  // A new PTY must not inherit application modes from the previous session.
+  SwitchToMainBuffer;
+  LastUsed := -1;
+  for I := 0 to FLines.Count - 1 do
+    for J := 0 to Length(FLines[I].Cells) - 1 do
+      if (FLines[I].Cells[J].Char <> '') and (FLines[I].Cells[J].Char <> ' ') then
+      begin
+        LastUsed := I;
+        Break;
+      end;
+  for I := 0 to LastUsed do
+    FScrollback.Add(FLines[I]);
+  while FScrollback.Count > Max(0, FMaxScrollback) do
+    FScrollback.Delete(0);
+  Cmd := Default(TAnsiCommand);
+  Cmd.Command := apcSoftTerminalReset;
+  ProcessCommand(Cmd);
+  FAlternateBuffer.Clear;
+  Clear;
+  FSavedCursor := FCursor;
+  FSavedCursorMain := FCursor;
+  FSavedCursorAlt := FCursor;
+  FSavedScrollTopMain := 0;
+  FSavedScrollTopAlt := 0;
+  FSavedScrollBottomMain := FHeight - 1;
+  FSavedScrollBottomAlt := FHeight - 1;
+  FLastChar := '';
+  FCarriageReturnPending := False;
+  FLastMouseCol := -1;
+  FLastMouseRow := -1;
+  ClearSelection;
+  ResetViewport;
+  FVisualScrollDelta := 0;
 end;
 
 procedure TTerminalBuffer.ClearLine(Y: Integer; Mode: Integer);

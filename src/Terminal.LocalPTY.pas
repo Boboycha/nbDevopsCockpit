@@ -306,8 +306,10 @@ const
 
 function OpenPTY(out Master, Slave: Integer; Name, Settings: Pointer;
   Size: Pointer): Integer; cdecl; external PTYLibrary name _PU + 'openpty';
-function PTYIoctl(FD: Integer; Request: NativeUInt; Arg: Pointer): Integer;
-  cdecl; external libc name _PU + 'ioctl';
+// ioctl has two fixed arguments. Apple ARM64 passes its variadic pointer
+// on the stack; declaring it fixed passes the wrong address to the kernel.
+function PTYIoctl(FD: Integer; Request: NativeUInt): Integer;
+  cdecl; varargs; external libc name _PU + 'ioctl';
 
 procedure PrepareFD(var FD: Integer);
 var NewFD: Integer;
