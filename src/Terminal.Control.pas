@@ -153,6 +153,7 @@ protected
     destructor Destroy; override;
 
     procedure WriteText(const Text: string);
+    procedure WriteCommand(const Text: string);
     procedure Clear;
     procedure StartLocalSession(const Executable: string = '';
       const Arguments: TArray<string> = nil; const Directory: string = '');
@@ -244,8 +245,8 @@ protected
     property PasteOnRightClick: Boolean read FPasteOnRightClick
       write FPasteOnRightClick default True;
     property OnData: TTerminalDataEvent read FOnData write FOnData;
-    (* OnUserInput is keyboard/paste input only. It excludes terminal
-       auto-responses and mouse-tracking bytes. *)
+    (* OnUserInput is keyboard, paste and WriteCommand input. It excludes
+       terminal auto-responses and mouse-tracking bytes. *)
     property OnUserInput: TTerminalDataEvent read FOnUserInput write FOnUserInput;
     property OnHostOutput: TTerminalHostOutputEvent
       read FOnHostOutput write FOnHostOutput;
@@ -801,6 +802,21 @@ begin
       FBuffer.ProcessCommand(Commands[I]);
 
     FNeedRedraw := True;
+  end;
+end;
+
+procedure TnbTerminalControl.WriteCommand(const Text: string);
+var
+  Data: string;
+begin
+  if Text = '' then Exit;
+
+  Data := Text + #13;
+  if Assigned(FOnData) then
+  begin
+    FOnData(Data);
+    if Assigned(FOnUserInput) then
+      FOnUserInput(Data);
   end;
 end;
 
