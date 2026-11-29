@@ -198,6 +198,21 @@ object DemoForm: TDemoForm
       Text = 'SSH bridge...'
       OnClick = SSHBridgeClick
     end
+    object lblPassword: TLabel
+      Position.X = 145.000000000000000000
+      Position.Y = 67.000000000000000000
+      Size.Width = 65.000000000000000000
+      Text = 'Password:'
+    end
+    object edPassword: TEdit
+      Position.X = 215.000000000000000000
+      Position.Y = 64.000000000000000000
+      Size.Width = 190.000000000000000000
+      Size.Height = 22.000000000000000000
+      Size.PlatformDefault = False
+      Password = True
+      TabOrder = 11
+    end
   end
   object odKey: TOpenDialog
     Left = 352

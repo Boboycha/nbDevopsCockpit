@@ -35,3 +35,5 @@ Synapse distribution; those files are not bundled here.
 - SHA-256: `dda530dc7f819e52238e31c3941304acdfbe395774d855d98cfdd06f0e55d7f2`
 - License: MIT
 - License text: `vendor/win64/LICENSE.sk4d`
+- Linux64 binary: `vendor/linux64/libsk4d.so` (RAD Studio 37.0 redistributable)
+- Linux64 SHA-256: `624895fd4215a10958add3d7338fd12c56491ad6f8bbb257caebf712b8480bf6`

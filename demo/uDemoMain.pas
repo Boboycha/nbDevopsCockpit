@@ -29,6 +29,8 @@ type
     edUser: TEdit;
     lblKey: TLabel;
     edKeyPath: TEdit;
+    lblPassword: TLabel;
+    edPassword: TEdit;
     btnBrowseKey: TCornerButton;
     odKey: TOpenDialog;
     btnLocalTerminal: TCornerButton;
@@ -66,6 +68,7 @@ begin
   SSHClient1.Port := Trim(edPort.Text);
   SSHClient1.User := Trim(edUser.Text);
   SSHClient1.KeyPath := Trim(edKeyPath.Text);
+  SSHClient1.Password := edPassword.Text;
 
   if SSHClient1.Host = '' then
   begin

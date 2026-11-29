@@ -35,6 +35,7 @@ lib/Win64/
 *.o
 *.a
 *.so
+!vendor/linux64/libsk4d.so
 *.dylib
 
 # --- Редакторы / IDE ---
