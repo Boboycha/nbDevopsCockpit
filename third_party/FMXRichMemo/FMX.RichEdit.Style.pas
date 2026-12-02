@@ -173,6 +173,7 @@ type
     procedure DragOver(const Data: TDragObject; const Point: TPointF; var Operation: TDragOperation); override;
     procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X: Single; Y: Single); override;
     procedure PMSetStyleLookup(var AMessage: TDispatchMessageWithValue<string>); message PM_SET_STYLE_LOOKUP;
+    procedure MMLinesClear(var Message: TDispatchMessage); message MM_MEMO_LINES_CLEAR;
     procedure MMLinesChanged(var Message: TDispatchMessage); message MM_MEMO_LINES_CHANGED;
     procedure PMInit(var Message: TDispatchMessage); message PM_INIT;
     procedure PaintChildren; override;
@@ -944,6 +945,14 @@ begin
   Result := Editor.LinesLayout.GetRegionForRange(LCaret, Range.Length);
 end;
 
+procedure TRichEditStyled.MMLinesClear(var Message: TDispatchMessage);
+begin
+  // New lines can be laid out before MM_MEMO_LINES_CHANGED arrives.
+  // Cached syntax/selection ranges still belong to the previous document.
+  TRichEditLinesLayout(Editor.LinesLayout).ClearCache;
+  TRichEditLinesLayout(Editor.LinesLayout).FSelectedRange.Clear;
+  inherited;
+end;
 procedure TRichEditStyled.MMLinesChanged(var Message: TDispatchMessage);
 begin
   inherited;
