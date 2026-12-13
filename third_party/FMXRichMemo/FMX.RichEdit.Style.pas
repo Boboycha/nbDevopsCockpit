@@ -277,14 +277,18 @@ begin
   SelRange.Clear;
   var SelBegin := SelectionController.SelBegin;
   var SelEnd := SelectionController.SelEnd;
-  if SelBegin.Line = SelEnd.Line then
-    SelRange.Add(SelBegin.Line, TTextRange.Create(SelBegin.Pos, SelectionController.SelLength))
-  else
+  // A document replacement may temporarily leave the old selection on empty lines.
+  if (Lines.Count = 0) or (SelBegin.Line < 0) or (SelEnd.Line >= Lines.Count) then
+    Exit;
+  for var I := SelBegin.Line to SelEnd.Line do
   begin
-    SelRange.Add(SelBegin.Line, TTextRange.Create(SelBegin.Pos, Lines.Lines[SelBegin.Line].Length));
-    for var i := SelBegin.Line + 1 to SelEnd.Line - 1 do
-      SelRange.Add(i, TTextRange.Create(0, Lines.Lines[i].Length));
-    SelRange.Add(SelEnd.Line, TTextRange.Create(0, SelEnd.Pos));
+    var LineLength := Lines.Lines[I].Length;
+    var First := 0;
+    var Stop := LineLength;
+    if I = SelBegin.Line then First := EnsureRange(SelBegin.Pos, 0, LineLength);
+    if I = SelEnd.Line then Stop := EnsureRange(SelEnd.Pos, 0, LineLength);
+    if Stop > First then
+      SelRange.Add(I, TTextRange.Create(First, Stop - First));
   end;
   TRichEditLinesLayout(LinesLayout).UpdateLayout;
 end;
@@ -441,6 +445,14 @@ end;
 
 procedure TRichEditLinesLayout.ReplaceLine(const AIndex: Integer; const ALine: string);
 begin
+  // The inherited setter can render the shorter text before MMLinesChanged.
+  // Never hand CoreText attributes that still describe the previous line.
+  if (AIndex >= 0) and (AIndex < Count) then
+  begin
+    if Items[AIndex].Layout <> nil then Items[AIndex].Layout.ClearAttributes;
+    FSelectedRange.Remove(AIndex);
+    ClearCache;
+  end;
   inherited;
   // We have to reapply style attributes after line modification
   if (AIndex >= 0) and (AIndex < Count) then // Guard against invalid indices (e.g. when lines are cleared)
@@ -499,6 +511,14 @@ begin
 end;
 
 procedure TRichEditLinesLayout.UpdateLayoutParams(const ALineIndex: Integer; const ALayout: TTextLayout);
+var
+  Available: Integer;
+
+  procedure AddRange(const R: TTextRange; const Attribute: TTextAttribute);
+  begin
+    if (R.Pos < 0) or (R.Pos >= Available) or (R.Length <= 0) then Exit;
+    ALayout.AddAttribute(TTextRange.Create(R.Pos, Min(R.Length, Available - R.Pos)), Attribute);
+  end;
 begin
   if not Assigned(FCodeSyntax) then
     Exit;
@@ -507,13 +527,15 @@ begin
   try
     inherited;
     ALayout.ClearAttributes;
-    for var Attr in FCodeSyntax.GetAttributesForLine(LinesSource[ALineIndex], ALineIndex) do
+    var SourceLine := LinesSource[ALineIndex];
+    Available := SourceLine.Length;
+    for var Attr in FCodeSyntax.GetAttributesForLine(SourceLine, ALineIndex) do
     begin
       if FSameFontFamily then
         Attr.Attribute.Font.Family := TextSettings.Font.Family;
       if FSameFontSize then
         Attr.Attribute.Font.Size := TextSettings.Font.Size;
-      ALayout.AddAttribute(Attr.Range, Attr.Attribute);
+      AddRange(Attr.Range, Attr.Attribute);
     end;
     var P := (FLineSpacing - 1) * GetLineHeight(ALineIndex) / 2;
     ALayout.Padding.Top := P;
@@ -527,7 +549,7 @@ begin
       Attr.Font := TextSettings.Font;
       Attr.Color := FSelectedColor;
 
-      ALayout.AddAttribute(FSelectedRange[ALineIndex], Attr);
+      AddRange(FSelectedRange[ALineIndex], Attr);
     end;
   finally
     ALayout.EndUpdate;

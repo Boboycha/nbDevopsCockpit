@@ -44,7 +44,29 @@ begin
  try
  if Phase=9 then begin
   if Loads<>9 then raise Exception.Create('Native clicks did not reach load action');
+  Document.ReadOnly:=False;
+  Editor.WordWrap:=True;
+  Document.LoadText('#!/usr/bin/env bash'+#10#10+'echo test'+#10+'df -hP');
+  Editor.SetFocus;
+  Editor.SelectAll;
+ end else if Phase=10 then begin
+  if Editor.SelText<>Editor.Text then raise Exception.Create('SelectAll mismatch');
+  Editor.SelLength:=0;Editor.SelStart:=5;Editor.SelLength:=18;
+ end else if Phase=11 then begin
+  Editor.SelectAll;
+ end else if Phase=12 then begin
+  Editor.DeleteSelection;
+ end else if Phase=13 then begin
+  if Editor.Text<>'' then raise Exception.Create('DeleteSelection failed');
+  Document.LoadText(Bodies[0]);Editor.SelectAll;
+ end else if Phase=14 then begin
+  Document.LoadText(Bodies[1]);
+ end else if Phase=15 then begin
+  if Editor.Text<>Bodies[1] then raise Exception.Create('Selected document replacement failed');
+  Log('MULTILINE SELECTION PASS');
   Log('DOCUMENT SWITCH PASS');Halt(0);
+ end;
+ if Phase>=9 then begin Inc(Phase);Timer.Enabled:=True;Exit;
  end;
  // Include an old selection while replacing the full document.
  if Editor.Text<>'' then begin Editor.SelStart:=0;Editor.SelLength:=Min(8,Length(Editor.Text));end;

@@ -322,6 +322,8 @@ procedure TnbFileListView.MouseUp(Button: TMouseButton; Shift: TShiftState;
 var
   Column: Integer;
 begin
+  // Drop handlers may show a modal dialog before inherited MouseUp runs.
+  ReleaseCapture;
   if (FPane <> nil) and (Button = TMouseButton.mbLeft)
     and (Y >= 0) and (Y <= ListHeaderHeight) then
   begin
@@ -1360,28 +1362,20 @@ begin
   Source := FDragSource;
   if (Button <> TMouseButton.mbLeft) or (Source = nil)
     or (not Source.FDragArmed) then Exit;
-  try
-    if Source.FDragging then
-    begin
-      ScreenPt := FList.LocalToScreen(PointF(X, Y));
-      Target := PaneAtScreenPoint(ScreenPt);
-      if (Target <> nil) and (Target <> Source)
-        and Assigned(Target.FOnFileDrop) then
-      begin
-        Target.SetDropIndicatorVisible(False);
-        ClearDropIndicator;
-        SetDraggingCursor(False);
-        Application.ProcessMessages;
-        Target.FOnFileDrop(Target, Source);
-      end;
-    end;
-  finally
-    ClearDropIndicator;
-    SetDraggingCursor(False);
-    Source.FDragArmed := False;
-    Source.FDragging := False;
-    FDragSource := nil;
+  Target := nil;
+  if Source.FDragging then
+  begin
+    ScreenPt := FList.LocalToScreen(PointF(X, Y));
+    Target := PaneAtScreenPoint(ScreenPt);
   end;
+  // Finish input state before calling user code, which can enter a modal loop.
+  ClearDropIndicator;
+  SetDraggingCursor(False);
+  Source.FDragArmed := False;
+  Source.FDragging := False;
+  FDragSource := nil;
+  if (Target <> nil) and (Target <> Source) and Assigned(Target.FOnFileDrop) then
+    Target.FOnFileDrop(Target, Source);
 end;
 procedure TnbFilePane.HandleDragOver(Sender: TObject; const AData: TDragObject;
   const APoint: TPointF; var AOperation: TDragOperation);

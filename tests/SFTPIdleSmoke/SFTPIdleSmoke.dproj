@@ -1,0 +1,17 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <ProjectGuid>{5432E660-4CD1-4B05-9370-C1BD514D412F}</ProjectGuid>
+    <MainSource>SFTPIdleSmoke.dpr</MainSource>
+    <Base>True</Base><Config>Debug</Config><Platform>Win64</Platform>
+    <AppType>Console</AppType><FrameworkType>None</FrameworkType>
+    <ProjectVersion>20.5</ProjectVersion>
+    <DCC_Namespace>System;System.Win;Winapi;Posix</DCC_Namespace>
+    <SYNAPSE_ROOT Condition="'$(SYNAPSE_ROOT)'==''">..\..\third_party\synapse</SYNAPSE_ROOT>
+    <DCC_UnitSearchPath>$(BaselineSource);..\..\src;$(SYNAPSE_ROOT);$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+    <DCC_ExeOutput>out\$(Platform)</DCC_ExeOutput>
+    <DCC_DcuOutput>out\$(Platform)\dcu</DCC_DcuOutput>
+    <BT_BuildType>Debug</BT_BuildType>
+  </PropertyGroup>
+  <ItemGroup><DelphiCompile Include="$(MainSource)"><MainSource>MainSource</MainSource></DelphiCompile></ItemGroup>
+  <Import Project="$(BDS)\Bin\CodeGear.Delphi.Targets" />
+</Project>

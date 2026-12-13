@@ -129,6 +129,8 @@ type
     procedure RequestStop;
     procedure Disconnect;
     procedure ProbeConnection;
+    { Main-thread lifecycle query; False permits deferred owner-side disposal. }
+    function WorkerRunning: Boolean;
 
     (* Отправка строки в SSH-канал. Кодируется в UTF-8 внутри. *)
     procedure WriteString(const S: string);
@@ -1158,6 +1160,11 @@ procedure TnbSSHClient.RequestStop;
 begin
   if Assigned(FWorker) then
     FWorker.RequestStop;
+end;
+
+function TnbSSHClient.WorkerRunning: Boolean;
+begin
+  Result := Assigned(FWorker) and not FWorker.Finished;
 end;
 
 procedure TnbSSHClient.ProbeConnection;

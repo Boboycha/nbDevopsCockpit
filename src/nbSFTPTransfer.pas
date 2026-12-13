@@ -49,6 +49,7 @@ type
   TnbSFTPTransferWorker = class(TThread)
   private
     FOwner: TnbSFTPTransfer;
+    FCancelRequested: Integer;
     FSourceInfo: TnbSFTPConnectionInfo;
     FTargetInfo: TnbSFTPConnectionInfo;
     FSourcePath: string;
@@ -62,6 +63,8 @@ type
     FLastProgressTick: UInt64;
     FTracePath: string;
     FIsDir: Boolean;
+    FSkippedSpecialFileCount: Integer;
+    function CancelRequested: Boolean;
     procedure Summary(const AMsg: string);
     procedure Trace(const AMsg: string);
     procedure QueueProgress(AForce: Boolean = False);
@@ -84,6 +87,7 @@ type
       AIsDir: Boolean = False);
 
     property Error: string read FError;
+    property SkippedSpecialFileCount: Integer read FSkippedSpecialFileCount;
   end;
 
   TnbSFTPTransfer = class(TComponent)
@@ -91,6 +95,7 @@ type
     FQueue: TQueue<TnbSFTPTransferJob>;
     FWorker: TnbSFTPTransferWorker;
     FPhase: TnbTransferPhase;
+    FLastSkippedSpecialFileCount: Integer;
     FOnProgress:   TnbTransferProgressEvent;
     FOnDone:       TNotifyEvent;
     FOnError:      TnbTransferErrorEvent;
@@ -109,6 +114,8 @@ type
 
     function Busy: Boolean;
     function PendingCount: Integer;
+    // Count for the last completed job, available inside OnDone/OnError.
+    property LastSkippedSpecialFileCount: Integer read FLastSkippedSpecialFileCount;
     procedure Cancel;
     procedure ClearQueue;
 
@@ -671,7 +678,8 @@ procedure TnbSFTPTransferWorker.CopyFileWithSessions(ASrc, ADst: TnbSFTPRawSessi
   const ASrcPath, ADstPath: string; ASize: Int64);
 var
   SrcHandle, DstHandle: PLIBSSH2_SFTP_HANDLE;
-  LocalSrc, LocalDst: TFileStream;
+  LocalSrc: TFileStream;
+  LocalDst: TnbSFTPLocalTarget;
   Buf: TBytes;
   ReadLen, WriteLen, Offset: NativeInt;
   RequestSize: NativeUInt;
@@ -688,16 +696,17 @@ begin
     else
       SrcHandle := ASrc.OpenRead(ASrcPath);
 
+    if CancelRequested then Exit;
     if ADst = nil then
     begin
       TDirectory.CreateDirectory(TPath.GetDirectoryName(ADstPath));
-      LocalDst := TFileStream.Create(ADstPath, fmCreate);
+      LocalDst := TnbSFTPLocalTarget.Create(ADstPath);
     end
     else
       DstHandle := ADst.OpenWrite(ADstPath);
 
     Remaining := ASize;
-    while not Terminated do
+    while not CancelRequested do
     begin
       if ASrc = nil then
         ReadLen := LocalSrc.Read(Buf[0], Length(Buf))
@@ -720,10 +729,10 @@ begin
       if ReadLen = 0 then Break;
 
       Offset := 0;
-      while (Offset < ReadLen) and not Terminated do
+      while (Offset < ReadLen) and not CancelRequested do
       begin
         if ADst = nil then
-          WriteLen := LocalDst.Write(Buf[Offset], ReadLen - Offset)
+          WriteLen := LocalDst.Stream.Write(Buf[Offset], ReadLen - Offset)
         else
           WriteLen := ADst.Write(DstHandle, Buf[Offset], ReadLen - Offset);
         if WriteLen = 0 then
@@ -733,11 +742,25 @@ begin
         QueueProgress;
       end;
     end;
+    if CancelRequested then Exit;
+    if (ASrc <> nil) and (Remaining > 0) then
+      raise Exception.Create('Incomplete source file in folder transfer');
+    if LocalDst <> nil then
+      LocalDst.Commit;
   finally
     if SrcHandle <> nil then ASrc.CloseFile(SrcHandle);
     if DstHandle <> nil then ADst.CloseFile(DstHandle);
     FreeAndNil(LocalSrc);
     FreeAndNil(LocalDst);
+  end;
+end;
+
+function IsSpecialFileMode(APermissions: Cardinal): Boolean;
+begin
+  case APermissions and $F000 of
+    $1000, $2000, $6000, $C000: Result := True;
+  else
+    Result := False;
   end;
 end;
 
@@ -756,14 +779,17 @@ type
     E: TSFTPEntry;
     Item: TFileItem;
   begin
-    if Terminated then Exit;
+    if CancelRequested then Exit;
     Entries := ASession.ListDir(ASrcBase);
     for E in Entries do
     begin
-      if Terminated then Exit;
+      if CancelRequested then Exit;
       if E.IsDir then
         ScanRemote(ASession, ASrcBase + '/' + E.Name,
           ADstBase + '/' + E.Name, AItems)
+      else if IsSpecialFileMode(E.Permissions) then
+        // FIFO, character device, block device, Unix socket: not file contents.
+        Inc(FSkippedSpecialFileCount)
       else
       begin
         Item.SrcPath := ASrcBase + '/' + E.Name;
@@ -782,10 +808,20 @@ type
     N: string;
     Item: TFileItem;
   begin
-    if Terminated then Exit;
+    if CancelRequested then Exit;
     Names := TDirectory.GetFiles(ASrcBase);
     for N in Names do
     begin
+      if CancelRequested then Exit;
+{$IFDEF POSIX}
+      if TFile.GetAttributes(N, False) *
+        [TFileAttribute.faNamedPipe, TFileAttribute.faCharacterDevice,
+         TFileAttribute.faBlockDevice, TFileAttribute.faSocket] <> [] then
+      begin
+        Inc(FSkippedSpecialFileCount);
+        Continue;
+      end;
+{$ENDIF}
       Item.SrcPath := N;
       Item.DstPath := ADstBase + '/' + ExtractFileName(N);
       Item.Size    := TFile.GetSize(N);
@@ -795,7 +831,7 @@ type
     Names := TDirectory.GetDirectories(ASrcBase);
     for N in Names do
     begin
-      if Terminated then Exit;
+      if CancelRequested then Exit;
       ScanLocal(N, ADstBase + '/' + ExtractFileName(N), AItems);
     end;
   end;
@@ -843,6 +879,7 @@ begin
   ErrList     := TStringList.Create;
   ErrCS       := TCriticalSection.Create;
   try
+    if CancelRequested then Abort;
     (* Фаза 1: сканирование *)
     FStage := tpScanning;
     FTotal := 0;
@@ -852,13 +889,13 @@ begin
     if not FSourceIsLocal then
     begin
       SrcSession := TnbSFTPRawSession.Create(FSourceInfo,
-        function: Boolean begin Result := Terminated; end, True);
+        function: Boolean begin Result := CancelRequested; end, True);
       SrcSession.Connect;
     end;
     if not FTargetIsLocal then
     begin
       DstSession := TnbSFTPRawSession.Create(FTargetInfo,
-        function: Boolean begin Result := Terminated; end, True);
+        function: Boolean begin Result := CancelRequested; end, True);
       DstSession.Connect;
     end;
 
@@ -880,7 +917,7 @@ begin
 
     for Item in Items do
     begin
-      if Terminated then Break;
+      if CancelRequested then Break;
       if DstSession <> nil then
         MkdirP(DstSession,
           TPath.GetDirectoryName(Item.DstPath).Replace('\', '/'))
@@ -900,7 +937,7 @@ begin
       FreeAndNil(DstSession);
     end;
 
-    if (not Terminated) and (Length(Items) > 0) then
+    if (not CancelRequested) and (Length(Items) > 0) then
     begin
       (* Фаза 3: параллельное копирование *)
       if FSourceIsLocal then
@@ -935,17 +972,17 @@ begin
               if not FSourceIsLocal then
               begin
                 MySrc := TnbSFTPRawSession.Create(FSourceInfo,
-                  function: Boolean begin Result := Terminated; end, True);
+                  function: Boolean begin Result := CancelRequested; end, True);
                 MySrc.Connect;
               end;
               if not FTargetIsLocal then
               begin
                 MyDst := TnbSFTPRawSession.Create(FTargetInfo,
-                  function: Boolean begin Result := Terminated; end, True);
+                  function: Boolean begin Result := CancelRequested; end, True);
                 MyDst.Connect;
               end;
 
-              while not Terminated do
+              while not CancelRequested do
               begin
                 MyIdx := TInterlocked.Increment(WorkIdx);
                 if MyIdx >= Length(Items) then Break;
@@ -1009,11 +1046,11 @@ begin
     FreeAndNil(Workers[I]);
   end;
 
-  if (FError = '') and (ErrList.Count > 0) then
+  if CancelRequested then
+    FError := 'Transfer cancelled'
+  else if (FError = '') and (ErrList.Count > 0) then
     FError := Format('%d file(s) failed to copy: %s',
-      [ErrList.Count, ErrList[0]])
-  else if (FError = '') and Terminated then
-    FError := 'Folder copy cancelled';
+      [ErrList.Count, ErrList[0]]);
 
   ErrCS.Free;
   ErrList.Free;
@@ -1030,11 +1067,17 @@ begin
   end;
 end;
 
+function TnbSFTPTransferWorker.CancelRequested: Boolean;
+begin
+  Result := Terminated or (TInterlocked.CompareExchange(FCancelRequested, 0, 0) <> 0);
+end;
+
 procedure TnbSFTPTransferWorker.Execute;
 var
   SourceSession, TargetSession: TnbSFTPRawSession;
   TargetExec: TnbSSHExecWriteSession;
-  LocalSourceStream, LocalTargetStream: TFileStream;
+  LocalSourceStream: TFileStream;
+  LocalTargetStream: TnbSFTPLocalTarget;
   SourceHandle, TargetHandle: PLIBSSH2_SFTP_HANDLE;
   PipelineQueue: TnbSFTPBufferQueue;
   ReaderThread: TThread;
@@ -1051,40 +1094,7 @@ var
   SshEagainCount, SshEagainWaitMs: Int64;
   SshMaxEagainStreak: Integer;
   StatusText, ModeText: string;
-  WasCancelled: Boolean;
 
-  procedure DeletePartialTarget;
-  var
-    CleanupSession: TnbSFTPRawSession;
-  begin
-    if FTargetIsLocal then
-    begin
-      try
-        if TFile.Exists(FTargetPath) then
-          TFile.Delete(FTargetPath);
-        Trace('partial local target deleted');
-      except
-      end;
-      Exit;
-    end;
-    CleanupSession := nil;
-    try
-      CleanupSession := TnbSFTPRawSession.Create(FTargetInfo,
-        function: Boolean
-        begin
-          Result := False;
-        end, True);
-      CleanupSession.Connect;
-      CleanupSession.DeleteFile(FTargetPath);
-      Trace('partial target deleted');
-    finally
-      if CleanupSession <> nil then
-      begin
-        CleanupSession.AbortDisconnect;
-        CleanupSession.Free;
-      end;
-    end;
-  end;
 begin
   if FIsDir then
   begin
@@ -1134,6 +1144,7 @@ begin
            FTargetInfo.Host, FTargetInfo.Port, FTargetPath]));
     end;
 
+    if CancelRequested then Abort;
     // --- Source setup ---
     if FSourceIsLocal then
     begin
@@ -1146,7 +1157,7 @@ begin
       SourceSession := TnbSFTPRawSession.Create(FSourceInfo,
         function: Boolean
         begin
-          Result := Terminated;
+          Result := CancelRequested;
         end, True);
       if TRANSFER_TRACE_ENABLED then
       begin
@@ -1167,10 +1178,23 @@ begin
           [FTotal, TraceTick - OpStarted]));
     end;
 
+    // --- Open source before touching the destination ---
+    if not FSourceIsLocal then
+    begin
+      if TRANSFER_TRACE_ENABLED then
+      begin
+        Trace('open source begin');
+        OpStarted := TraceTick;
+      end;
+      SourceHandle := SourceSession.OpenRead(FSourcePath);
+      if TRANSFER_TRACE_ENABLED then
+        Trace(Format('open source end elapsed=%dms', [TraceTick - OpStarted]));
+    end;
+    if CancelRequested then Abort;
     // --- Target setup ---
     if FTargetIsLocal then
     begin
-      LocalTargetStream := TFileStream.Create(FTargetPath, fmCreate);
+      LocalTargetStream := TnbSFTPLocalTarget.Create(FTargetPath);
     end
     else
     begin
@@ -1178,13 +1202,13 @@ begin
         TargetExec := TnbSSHExecWriteSession.Create(FTargetInfo,
           function: Boolean
           begin
-            Result := Terminated;
+            Result := CancelRequested;
           end)
       else
         TargetSession := TnbSFTPRawSession.Create(FTargetInfo,
           function: Boolean
           begin
-            Result := Terminated;
+            Result := CancelRequested;
           end, True);
       if TRANSFER_TRACE_ENABLED then
       begin
@@ -1199,18 +1223,6 @@ begin
         Trace(Format('connect target end elapsed=%dms', [TraceTick - OpStarted]));
     end;
 
-    // --- Open SFTP handles ---
-    if not FSourceIsLocal then
-    begin
-      if TRANSFER_TRACE_ENABLED then
-      begin
-        Trace('open source begin');
-        OpStarted := TraceTick;
-      end;
-      SourceHandle := SourceSession.OpenRead(FSourcePath);
-      if TRANSFER_TRACE_ENABLED then
-        Trace(Format('open source end elapsed=%dms', [TraceTick - OpStarted]));
-    end;
     if (TargetSession <> nil) then
     begin
       if TRANSFER_TRACE_ENABLED then
@@ -1218,6 +1230,7 @@ begin
         Trace('open target begin');
         OpStarted := TraceTick;
       end;
+      if CancelRequested then Abort;
       TargetHandle := TargetSession.OpenWrite(FTargetPath);
       if TRANSFER_TRACE_ENABLED then
         Trace(Format('open target end elapsed=%dms', [TraceTick - OpStarted]));
@@ -1240,7 +1253,7 @@ begin
         try
           SetLength(ReadBuffer, STREAM_BUFFER_SIZE);
           TotalRead := 0;
-          while not Terminated do
+          while not CancelRequested do
           begin
             ReadStarted := TraceTick;
             if FSourceIsLocal then
@@ -1266,7 +1279,7 @@ begin
               // When FTotal = 0 (server did not report size) we fall back to
               // SFTP_READ_CHUNK (32 KB) per call to stay safe.
               LocalReadLen := 0;
-              while (LocalReadLen < Length(ReadBuffer)) and not Terminated do
+              while (LocalReadLen < Length(ReadBuffer)) and not CancelRequested do
               begin
                 if (FTotal > 0) and (TotalRead >= FTotal) then Break;
                 RequestSize := NativeUInt(Length(ReadBuffer) - LocalReadLen);
@@ -1291,7 +1304,7 @@ begin
             if not PipelineQueue.Push(Chunk,
               function: Boolean
               begin
-                Result := Terminated;
+                Result := CancelRequested;
               end) then
               Break;
             Inc(PushWaitMs, TraceTick - WaitStarted);
@@ -1308,20 +1321,20 @@ begin
     ReaderThread.FreeOnTerminate := False;
     ReaderThread.Start;
 
-    while not Terminated do
+    while not CancelRequested do
     begin
       WaitStarted := TraceTick;
       if not PipelineQueue.Pop(Buffer,
         function: Boolean
         begin
-          Result := Terminated;
+          Result := CancelRequested;
         end) then
         Break;
       Inc(PopWaitMs, TraceTick - WaitStarted);
 
       ReadLen := Length(Buffer);
       Offset := 0;
-      while (Offset < ReadLen) and not Terminated do
+      while (Offset < ReadLen) and not CancelRequested do
       begin
         if TRANSFER_TRACE_ENABLED then
         begin
@@ -1333,7 +1346,7 @@ begin
         end;
         WriteStarted := TraceTick;
         if FTargetIsLocal then
-          WriteLen := LocalTargetStream.Write(Buffer[Offset], ReadLen - Offset)
+          WriteLen := LocalTargetStream.Stream.Write(Buffer[Offset], ReadLen - Offset)
         else if TARGET_WRITE_MODE_SSH_EXEC then
           WriteLen := TargetExec.Write(Buffer[Offset], ReadLen - Offset)
         else
@@ -1368,13 +1381,13 @@ begin
     FreeAndNil(PipelineQueue);
     if ReaderError <> '' then
       raise Exception.Create(ReaderError);
-    if (FTotal > 0) and (FDone < FTotal) then
+    if not CancelRequested and (FTotal > 0) and (FDone < FTotal) then
       raise Exception.CreateFmt(
         'Transfer incomplete: %d of %d bytes transferred (%d missing)',
         [FDone, FTotal, FTotal - FDone]);
   except
     on E: EAbort do
-      if not Terminated then
+      if not CancelRequested then
       begin
         FError := E.Message;
         Trace('abort: ' + E.Message);
@@ -1398,7 +1411,15 @@ begin
 
   // --- Close target ---
   if FTargetIsLocal then
-    FreeAndNil(LocalTargetStream)
+  begin
+    try
+      if not CancelRequested and (FError = '') and (LocalTargetStream <> nil) then
+        LocalTargetStream.Commit;
+    except
+      on E: Exception do FError := E.Message;
+    end;
+    FreeAndNil(LocalTargetStream);
+  end
   else
   begin
     if TargetSession <> nil then
@@ -1469,20 +1490,9 @@ begin
   end;
   Trace('abort sessions end');
 
-  WasCancelled := Terminated;
-  if WasCancelled or (FError <> '') then
-  begin
-    try
-      DeletePartialTarget;
-    except
-      on E: Exception do
-        if WasCancelled then
-          FError := 'Transfer cancelled, but partial target file was not deleted: ' +
-            E.Message;
-    end;
-    if WasCancelled and (FError = '') then
-      FError := 'Transfer cancelled';
-  end;
+  // Never reconnect to unlink a remote path: it may predate this transfer.
+  if CancelRequested then
+    FError := 'Transfer cancelled';
 
   if FError = '' then
     StatusText := 'ok'
@@ -1557,7 +1567,8 @@ end;
 procedure TnbSFTPTransfer.Cancel;
 begin
   if FWorker <> nil then
-    FWorker.Terminate;
+    // Terminate before Execute can skip the completion callback and stall the queue.
+    TInterlocked.Exchange(FWorker.FCancelRequested, 1);
 end;
 
 procedure TnbSFTPTransfer.ClearQueue;
@@ -1602,6 +1613,7 @@ end;
 
 procedure TnbSFTPTransfer.StartJob(const AJob: TnbSFTPTransferJob);
 begin
+  FLastSkippedSpecialFileCount := 0;
   if AJob.SourceIsLocal then
     FPhase := tpUpload
   else if AJob.TargetIsLocal then
@@ -1682,6 +1694,7 @@ procedure TnbSFTPTransfer.WorkerFinished(AWorker: TnbSFTPTransferWorker;
   const AError: string);
 begin
   if AWorker <> FWorker then Exit;
+  FLastSkippedSpecialFileCount := AWorker.SkippedSpecialFileCount;
   FWorker := nil;
   FPhase := tpIdle;
 

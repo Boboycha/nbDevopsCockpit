@@ -47,7 +47,8 @@ type
       ALineEnding: TnbLineEnding = leLF);
     procedure LoadBytes(const ABytes: TBytes);
     function Encode: TBytes;
-    procedure MarkClean;
+    procedure MarkClean; overload;
+    procedure MarkClean(const ASavedText: string); overload;
     procedure Subscribe(const AObserver: TnbTextDocumentChangedEvent);
     procedure Unsubscribe(const AObserver: TnbTextDocumentChangedEvent);
     property Modified: Boolean read GetModified;
@@ -306,10 +307,17 @@ end;
 
 procedure TnbTextDocument.MarkClean;
 begin
-  if not Modified then
-    Exit;
-  FCleanText := FText;
-  Notify([dcState]);
+  MarkClean(FText);
+end;
+
+procedure TnbTextDocument.MarkClean(const ASavedText: string);
+var
+  WasModified: Boolean;
+begin
+  WasModified := Modified;
+  FCleanText := ASavedText;
+  if WasModified <> Modified then
+    Notify([dcState]);
 end;
 
 end.

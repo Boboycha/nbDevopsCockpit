@@ -182,8 +182,8 @@ const
 {$ENDIF}
 {$IFDEF MACOS}
 const
-  LIB_NAMES: array[0..1] of string = (
-    'libssh2.dylib', 'libssh2.1.dylib');
+  LIB_NAMES: array[0..2] of string = (
+    '@executable_path/libssh2.dylib', 'libssh2.dylib', 'libssh2.1.dylib');
 {$ENDIF}
 
 var

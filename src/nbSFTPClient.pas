@@ -27,6 +27,18 @@ type
   TSFTPProgressEvent = procedure(Sender: TObject; ADone, ATotal: Int64) of object;
   TSFTPTransferDoneEvent = procedure(Sender: TObject; const APath: string) of object;
 
+  // Only publish a completed local file. Cleanup owns the staging path alone.
+  TnbSFTPLocalTarget = class
+  private
+    FPath, FStaging: string;
+    FStream: TFileStream;
+  public
+    constructor Create(const APath: string);
+    destructor Destroy; override;
+    procedure Commit;
+    property Stream: TFileStream read FStream;
+  end;
+
   TnbSFTPClient = class;
 
   TSFTPCommandKind = (sckListDir, sckDownload, sckUpload, sckDelete, sckRemoveDir,
@@ -121,6 +133,7 @@ type
     procedure CloseHandle(var AHandle: PLIBSSH2_SFTP_HANDLE);
     function ConnectSession(ANotify: Boolean = True): Boolean;
     procedure CloseSession;
+    function ProbeSession: Boolean;
     procedure ProcessCommand(const ACmd: TSFTPCommand);
     procedure CmdListDir(const APath: string);
     procedure CmdDownload(const ARemotePath, ALocalPath: string);
@@ -229,6 +242,9 @@ const
   LIBSSH2_FX_FILE_ALREADY_EXISTS = 11;
   RAW_STREAM_OPERATION_TIMEOUT_MS = 30000;
   SFTP_WORKER_OPERATION_TIMEOUT_MS = 30000;
+  SFTP_IDLE_PROBE_MS = 30000;
+  SFTP_BEFORE_COMMAND_PROBE_MS = 5000;
+  SFTP_PROBE_TIMEOUT_MS = 2000;
   SFTP_HANDLE_CLOSE_TIMEOUT_MS = 1500;
   S_IFMT = $F000;
   S_IFDIR = $4000;
@@ -244,8 +260,8 @@ const
 {$ENDIF}
 {$IFDEF MACOS}
 const
-  LIB_NAMES: array[0..1] of string = (
-    'libssh2.dylib', 'libssh2.1.dylib');
+  LIB_NAMES: array[0..2] of string = (
+    '@executable_path/libssh2.dylib', 'libssh2.dylib', 'libssh2.1.dylib');
 {$ENDIF}
 
 type
@@ -886,7 +902,9 @@ begin
       Entry := Default(TSFTPEntry);
       Entry.Name  := TEncoding.UTF8.GetString(Buf, 0, ReadLen);
       Entry.Size  := Attrs.filesize;
-      Entry.IsDir := (Attrs.permissions and S_IFMT) = S_IFDIR;
+      if (Attrs.flags and LIBSSH2_SFTP_ATTR_PERMISSIONS) <> 0 then
+        Entry.Permissions := Attrs.permissions;
+      Entry.IsDir := (Entry.Permissions and S_IFMT) = S_IFDIR;
       Result := Result + [Entry];
     end;
   finally
@@ -1250,52 +1268,83 @@ begin
   FreeAndNil(FSocket);
 end;
 
+function TSFTPWorkerThread.ProbeSession: Boolean;
+var
+  Attrs: TLIBSSH2_SFTP_ATTRIBUTES;
+  RC: Integer;
+begin
+  // A status reply (including permission denied) proves that SFTP is responsive.
+  // Only run between commands, never concurrently with another libssh2 call.
+  Result := False;
+  try
+    RC := WaitResultFor(
+      function: Integer
+      begin
+        Result := ssh2_sftp_stat_ex(FSFTP, PAnsiChar(AnsiString('.')), 1,
+          LIBSSH2_SFTP_STAT, @Attrs);
+      end, SFTP_PROBE_TIMEOUT_MS);
+    Result := (RC = 0) or (RC = LIBSSH2_ERROR_SFTP_PROTOCOL);
+  except
+    on E: Exception do Result := False;
+  end;
+end;
+
 procedure TSFTPWorkerThread.Execute;
 var
   Cmd: TSFTPCommand;
-  ErrorMessage: string;
+  LastActivity, IdleMs: UInt64;
+  Browsing, HasCommand, CanRetry: Boolean;
 begin
   try
     if not ConnectSession then Exit;
+    Browsing := False;
+    LastActivity := TThread.GetTickCount64;
     while not Terminated do
     begin
-      if PopCommand(Cmd) then
+      HasCommand := PopCommand(Cmd);
+      IdleMs := TThread.GetTickCount64 - LastActivity;
+      if (FSFTP <> nil) and
+         ((HasCommand and (IdleMs >= SFTP_BEFORE_COMMAND_PROBE_MS)) or
+          (Browsing and (IdleMs >= SFTP_IDLE_PROBE_MS))) then
       begin
+        // Retire a stale transport silently. Reauthenticate only on demand.
+        if not ProbeSession then CloseSession;
+        LastActivity := TThread.GetTickCount64;
+      end;
+      if Terminated then Break;
+      if not HasCommand then
+      begin
+        Sleep(25);
+        Continue;
+      end;
+
+      Browsing := Browsing or (Cmd.Kind = sckListDir);
+      CanRetry := (Cmd.Kind = sckListDir) and (FSFTP <> nil);
+      repeat
         try
+          if (FSFTP = nil) and not ConnectSession(False) then
+            raise Exception.Create(FCurrentError);
+          if Terminated then Break;
           ProcessCommand(Cmd);
+          Break;
         except
           on E: Exception do
           begin
-            ErrorMessage := E.Message;
-            if (Cmd.Kind = sckListDir) and not Terminated then
+            if Terminated then Break;
+            if not CanRetry then
             begin
-              CloseSession;
-              try
-                if ConnectSession(False) and not Terminated then
-                begin
-                  try
-                    ProcessCommand(Cmd);
-                    Continue;
-                  except
-                    on RetryError: Exception do
-                      ErrorMessage := RetryError.Message;
-                  end;
-                end
-                else if FCurrentError <> '' then
-                  ErrorMessage := FCurrentError;
-              except
-                on ReconnectError: Exception do
-                  ErrorMessage := ErrorMessage + '; reconnect failed: ' +
-                    ReconnectError.Message;
-              end;
+              if FSFTP = nil then CloseSession;
+              FCurrentError := E.Message;
+              Synchronize(DoError);
+              Break;
             end;
-            FCurrentError := ErrorMessage;
-            Synchronize(DoError);
+            // Only a read-only listing can safely be replayed once.
+            CanRetry := False;
+            CloseSession;
           end;
         end;
-      end
-      else
-        Sleep(25);
+      until Terminated;
+      LastActivity := TThread.GetTickCount64;
     end;
   finally
     CloseSession;
@@ -1382,15 +1431,49 @@ begin
   end;
 end;
 
+constructor TnbSFTPLocalTarget.Create(const APath: string);
+var
+  Temp: string;
+begin
+  inherited Create;
+  FPath := ExpandFileName(APath);
+  Temp := ExtractFilePath(FPath) + '.nb-' + TGUID.NewGuid.ToString + '.part';
+  FStream := TFileStream.Create(Temp, fmCreate, $180);
+  FStaging := Temp;
+end;
+
+destructor TnbSFTPLocalTarget.Destroy;
+begin
+  FStream.Free;
+  if FStaging <> '' then
+    System.SysUtils.DeleteFile(FStaging);
+  inherited;
+end;
+
+procedure TnbSFTPLocalTarget.Commit;
+begin
+  FreeAndNil(FStream);
+  {$IFDEF MSWINDOWS}
+  if FileExists(FPath) then
+  begin
+    if not Winapi.Windows.ReplaceFile(PChar(FPath), PChar(FStaging), nil, 0, nil, nil) then
+      RaiseLastOSError;
+  end
+  else
+  {$ENDIF}
+    if not RenameFile(FStaging, FPath) then
+      RaiseLastOSError;
+  FStaging := '';
+end;
+
 procedure TSFTPWorkerThread.CmdDownload(const ARemotePath, ALocalPath: string);
 var
   PathA: AnsiString;
   Handle: PLIBSSH2_SFTP_HANDLE;
   Buf: TBytes;
   ReadLen: NativeInt;
-  Stream: TFileStream;
+  Target: TnbSFTPLocalTarget;
   Attrs: TLIBSSH2_SFTP_ATTRIBUTES;
-  LSuccess: Boolean;
 begin
   PathA := ToUtf8Ansi(ARemotePath);
   FillChar(Attrs, SizeOf(Attrs), 0);
@@ -1408,10 +1491,10 @@ begin
     end));
   if Handle = nil then raise Exception.Create('Open remote file failed');
 
-  TDirectory.CreateDirectory(TPath.GetDirectoryName(ALocalPath));
-  Stream := TFileStream.Create(ALocalPath, fmCreate);
-  LSuccess := False;
+  Target := nil;
   try
+    TDirectory.CreateDirectory(TPath.GetDirectoryName(ALocalPath));
+    Target := TnbSFTPLocalTarget.Create(ALocalPath);
     SetLength(Buf, 32768);
     FCurrentDone := 0;
     FCurrentTotal := Attrs.filesize;
@@ -1423,24 +1506,23 @@ begin
         end);
       if ReadLen > 0 then
       begin
-        Stream.WriteBuffer(Buf[0], ReadLen);
+        Target.Stream.WriteBuffer(Buf[0], ReadLen);
         Inc(FCurrentDone, ReadLen);
         Synchronize(DoProgress);
       end;
     until (ReadLen <= 0) or Terminated;
     if Terminated then Exit;
     if ReadLen < 0 then raise Exception.Create('Download failed');
-    LSuccess := True;
-    Stream.Free;
-    Stream := nil;
-    FCurrentPath := ARemotePath;
-    Synchronize(DoTransferDone);
+    if ((Attrs.flags and LIBSSH2_SFTP_ATTR_SIZE) <> 0) and
+       (FCurrentDone <> FCurrentTotal) then
+      raise Exception.Create('Download size mismatch');
+    Target.Commit;
   finally
-    Stream.Free;
-    if (not LSuccess) and FileExists(ALocalPath) then
-      System.SysUtils.DeleteFile(ALocalPath);
+    Target.Free;
     CloseHandle(Handle);
   end;
+  FCurrentPath := ARemotePath;
+  Synchronize(DoTransferDone);
 end;
 
 procedure TSFTPWorkerThread.CmdUpload(const ALocalPath, ARemotePath: string);
@@ -1452,21 +1534,22 @@ var
   WriteLen, Offset: NativeInt;
   Stream: TFileStream;
 begin
-  PathA := ToUtf8Ansi(ARemotePath);
-  Handle := PLIBSSH2_SFTP_HANDLE(WaitPointer(
-    function: Pointer
-    begin
-      Result := ssh2_sftp_open_ex(FSFTP, PAnsiChar(PathA), Length(PathA),
-        LIBSSH2_FXF_WRITE or LIBSSH2_FXF_CREAT or LIBSSH2_FXF_TRUNC,
-        $1A4, LIBSSH2_SFTP_OPENFILE);
-    end));
-  if Handle = nil then raise Exception.Create('Open remote file failed');
-
+  Handle := nil;
   Stream := TFileStream.Create(ALocalPath, fmOpenRead or fmShareDenyWrite);
   try
     SetLength(Buf, 32768);
     FCurrentDone := 0;
     FCurrentTotal := Stream.Size;
+    if Terminated then Exit;
+    PathA := ToUtf8Ansi(ARemotePath);
+    Handle := PLIBSSH2_SFTP_HANDLE(WaitPointer(
+      function: Pointer
+      begin
+        Result := ssh2_sftp_open_ex(FSFTP, PAnsiChar(PathA), Length(PathA),
+          LIBSSH2_FXF_WRITE or LIBSSH2_FXF_CREAT or LIBSSH2_FXF_TRUNC,
+          $1A4, LIBSSH2_SFTP_OPENFILE);
+      end));
+    if Handle = nil then raise Exception.Create('Open remote file failed');
     repeat
       ReadLen := Stream.Read(Buf[0], Length(Buf));
       Offset := 0;
@@ -1488,12 +1571,27 @@ begin
         Synchronize(DoProgress);
       end;
     until (ReadLen = 0) or Terminated;
-    FCurrentPath := ARemotePath;
-    Synchronize(DoTransferDone);
+    if Terminated then Exit;
+    if FCurrentDone <> FCurrentTotal then
+      raise Exception.Create('Upload size mismatch');
+    // A server can report a delayed write error when closing the handle.
+    try
+      if WaitResult(
+        function: Integer
+        begin
+          Result := ssh2_sftp_close_handle(Handle);
+        end) <> 0 then
+        raise Exception.Create('Close uploaded file failed');
+    finally
+      Handle := nil;
+    end;
   finally
     Stream.Free;
     CloseHandle(Handle);
   end;
+  if Terminated then Exit;
+  FCurrentPath := ARemotePath;
+  Synchronize(DoTransferDone);
 end;
 
 procedure TSFTPWorkerThread.CmdDelete(const ARemotePath: string);
