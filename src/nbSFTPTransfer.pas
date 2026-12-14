@@ -46,6 +46,11 @@ type
     IsDir: Boolean;
   end;
 
+  TnbTransferFile = record
+    SrcPath, DstPath: string;
+    Size: Int64;
+  end;
+
   TnbSFTPTransferWorker = class(TThread)
   private
     FOwner: TnbSFTPTransfer;
@@ -62,7 +67,8 @@ type
     FTotal: Int64;
     FLastProgressTick: UInt64;
     FTracePath: string;
-    FIsDir: Boolean;
+    FIsDir, FPrepareOnly: Boolean;
+    FFiles: TArray<TnbTransferFile>;
     FSkippedSpecialFileCount: Integer;
     function CancelRequested: Boolean;
     procedure Summary(const AMsg: string);
@@ -77,6 +83,7 @@ type
     procedure CopyFileWithSessions(ASrc, ADst: TnbSFTPRawSession;
       const ASrcPath, ADstPath: string; ASize: Int64);
     procedure ExecuteFolder;
+    procedure ExecuteFile;
   protected
     procedure Execute; override;
   public
@@ -93,6 +100,8 @@ type
   TnbSFTPTransfer = class(TComponent)
   private
     FQueue: TQueue<TnbSFTPTransferJob>;
+    FFiles: TArray<TnbTransferFile>;
+    FClosing: Boolean;
     FWorker: TnbSFTPTransferWorker;
     FPhase: TnbTransferPhase;
     FLastSkippedSpecialFileCount: Integer;
@@ -103,7 +112,7 @@ type
     FOnFileCopying:  TnbTransferFileEvent;
     FOnFileDone:     TnbTransferFileDoneEvent;
 
-    procedure StartJob(const AJob: TnbSFTPTransferJob);
+    procedure StartJob(const AJob: TnbSFTPTransferJob; PrepareOnly: Boolean = False);
     procedure StartNextQueuedJob;
     procedure WorkerFinished(AWorker: TnbSFTPTransferWorker;
       const AError: string);
@@ -114,6 +123,9 @@ type
 
     function Busy: Boolean;
     function PendingCount: Integer;
+    // Prepare folders without starting an independent worker pool.
+    procedure StartQueuedItem(const Job: TnbSFTPTransferJob);
+    property PreparedFiles: TArray<TnbTransferFile> read FFiles;
     // Count for the last completed job, available inside OnDone/OnError.
     property LastSkippedSpecialFileCount: Integer read FLastSkippedSpecialFileCount;
     procedure Cancel;
@@ -549,19 +561,32 @@ begin
     FStage := tpStream;
 end;
 
+var
+  SummaryLock: TCriticalSection;
+
 procedure TnbSFTPTransferWorker.Summary(const AMsg: string);
 var
   Path, Line: string;
 begin
   if not TRANSFER_SUMMARY_ENABLED then Exit;
 
-  Path := TPath.Combine(ExtractFilePath(ParamStr(0)), 'logs');
-  ForceDirectories(Path);
-  Path := TPath.Combine(Path, 'sftp-transfer-summary.log');
+  SummaryLock.Acquire;
+  try
+    try
+      Path := TPath.Combine(ExtractFilePath(ParamStr(0)), 'logs');
+      ForceDirectories(Path);
+      Path := TPath.Combine(Path, 'sftp-transfer-summary.log');
 
-  Line := FormatDateTime('yyyy-mm-dd hh:nn:ss.zzz', Now) +
-    Format(' [thread %d] ', [TThread.CurrentThread.ThreadID]) + AMsg + sLineBreak;
-  TFile.AppendAllText(Path, Line, TEncoding.UTF8);
+      Line := FormatDateTime('yyyy-mm-dd hh:nn:ss.zzz', Now) +
+        Format(' [thread %d] ', [TThread.CurrentThread.ThreadID]) + AMsg + sLineBreak;
+      TFile.AppendAllText(Path, Line, TEncoding.UTF8);
+    except
+      // Diagnostics must not prevent releasing the transfer slot.
+      on E: Exception do Exit;
+    end;
+  finally
+    SummaryLock.Release;
+  end;
 end;
 
 procedure TnbSFTPTransferWorker.Trace(const AMsg: string);
@@ -601,10 +626,10 @@ begin
   Stage := FStage;
   Done := FDone;
   Total := FTotal;
-  TThread.Queue(nil,
+  TThread.Queue(Self,
     procedure
     begin
-      if Owner.FWorker <> nil then
+      if not Owner.FClosing and (Owner.FWorker = Self) then
       begin
         Owner.FPhase := Stage;
         Owner.WorkerProgress(Done, Total);
@@ -626,7 +651,7 @@ begin
   Sz := ASize;
   I := AIdx;
   T := ATotal;
-  TThread.Queue(nil, procedure
+  TThread.Queue(Self, procedure
   begin
     if (Owner <> nil) and Assigned(Owner.FOnFileQueued) then
       Owner.FOnFileQueued(Owner, N, Sz, I, T);
@@ -647,7 +672,7 @@ begin
   Sz := ASize;
   I := AIdx;
   T := ATotal;
-  TThread.Queue(nil, procedure
+  TThread.Queue(Self, procedure
   begin
     if (Owner <> nil) and Assigned(Owner.FOnFileCopying) then
       Owner.FOnFileCopying(Owner, N, Sz, I, T);
@@ -667,7 +692,7 @@ begin
   Err := AError;
   I := AIdx;
   T := ATotal;
-  TThread.Queue(nil, procedure
+  TThread.Queue(Self, procedure
   begin
     if (Owner <> nil) and Assigned(Owner.FOnFileDone) then
       Owner.FOnFileDone(Owner, N, I, T, Err);
@@ -766,11 +791,7 @@ end;
 
 procedure TnbSFTPTransferWorker.ExecuteFolder;
 type
-  TFileItem = record
-    SrcPath: string;
-    DstPath: string;
-    Size: Int64;
-  end;
+  TFileItem = TnbTransferFile;
 
   procedure ScanRemote(ASession: TnbSFTPRawSession;
     const ASrcBase, ADstBase: string; var AItems: TArray<TFileItem>);
@@ -905,8 +926,9 @@ begin
     else
       ScanRemote(SrcSession, FSourcePath, FTargetPath, Items);
 
-    for I := 0 to High(Items) do
-      FireFileQueued(TPath.GetFileName(Items[I].SrcPath),
+    if not FPrepareOnly then
+      for I := 0 to High(Items) do
+        FireFileQueued(TPath.GetFileName(Items[I].SrcPath),
         Items[I].Size, I, Length(Items));
 
     (* Фаза 2: создание папок назначения *)
@@ -937,7 +959,9 @@ begin
       FreeAndNil(DstSession);
     end;
 
-    if (not CancelRequested) and (Length(Items) > 0) then
+    if FPrepareOnly then
+      FFiles := Items
+    else if (not CancelRequested) and (Length(Items) > 0) then
     begin
       (* Фаза 3: параллельное копирование *)
       if FSourceIsLocal then
@@ -1073,6 +1097,21 @@ begin
 end;
 
 procedure TnbSFTPTransferWorker.Execute;
+begin
+  try
+    if FIsDir then ExecuteFolder else ExecuteFile;
+  except
+    on E: Exception do FError := E.ClassName + ': ' + E.Message;
+  end;
+  // Exactly one completion, including failures in setup or teardown.
+  TThread.Queue(Self,
+    procedure
+    begin
+      if FOwner <> nil then FOwner.WorkerFinished(Self, FError);
+    end);
+end;
+
+procedure TnbSFTPTransferWorker.ExecuteFile;
 var
   SourceSession, TargetSession: TnbSFTPRawSession;
   TargetExec: TnbSSHExecWriteSession;
@@ -1084,8 +1123,6 @@ var
   Buffer: TBytes;
   ReadLen, WriteLen, Offset: NativeInt;
   OpStarted: UInt64;
-  Owner: TnbSFTPTransfer;
-  ErrorText: string;
   ReaderError: string;
   TransferStarted: UInt64;
   ReadStarted, WriteStarted, WaitStarted: UInt64;
@@ -1096,20 +1133,6 @@ var
   StatusText, ModeText: string;
 
 begin
-  if FIsDir then
-  begin
-    ExecuteFolder;
-    var OwnerRef := FOwner;
-    var ErrRef   := FError;
-    TThread.Queue(nil,
-      procedure
-      begin
-        if OwnerRef <> nil then
-          OwnerRef.WorkerFinished(Self, ErrRef);
-      end);
-    Exit;
-  end;
-
   SourceSession := nil;
   TargetSession := nil;
   TargetExec := nil;
@@ -1519,14 +1542,6 @@ begin
      IfThen(FSourceIsLocal, 'local', FSourceInfo.Host) + ':' + FSourcePath,
      IfThen(FTargetIsLocal, 'local', FTargetInfo.Host) + ':' + FTargetPath]));
 
-  Owner := FOwner;
-  ErrorText := FError;
-  TThread.Queue(nil,
-    procedure
-    begin
-      if Owner <> nil then
-        Owner.WorkerFinished(Self, ErrorText);
-    end);
 end;
 
 { TnbSFTPTransfer }
@@ -1539,12 +1554,14 @@ end;
 
 destructor TnbSFTPTransfer.Destroy;
 begin
+  FClosing := True;
   ClearQueue;
   if FWorker <> nil then
   begin
     FWorker.FOwner := nil;
     FWorker.Terminate;
     FWorker.WaitFor;
+    TThread.RemoveQueuedEvents(FWorker);
     FreeAndNil(FWorker);
   end;
   FreeAndNil(FQueue);
@@ -1611,7 +1628,13 @@ begin
   StartJob(Job);
 end;
 
-procedure TnbSFTPTransfer.StartJob(const AJob: TnbSFTPTransferJob);
+procedure TnbSFTPTransfer.StartQueuedItem(const Job: TnbSFTPTransferJob);
+begin
+  if Busy then raise Exception.Create('Transfer slot is busy');
+  StartJob(Job, Job.IsDir);
+end;
+
+procedure TnbSFTPTransfer.StartJob(const AJob: TnbSFTPTransferJob; PrepareOnly: Boolean);
 begin
   FLastSkippedSpecialFileCount := 0;
   if AJob.SourceIsLocal then
@@ -1623,6 +1646,8 @@ begin
   FWorker := TnbSFTPTransferWorker.Create(Self, AJob.SourceInfo, AJob.TargetInfo,
     AJob.SourcePath, AJob.TargetPath, AJob.SourceIsLocal, AJob.TargetIsLocal,
     AJob.IsDir);
+  FFiles := nil;
+  FWorker.FPrepareOnly := PrepareOnly;
   FWorker.Start;
 end;
 
@@ -1693,7 +1718,8 @@ end;
 procedure TnbSFTPTransfer.WorkerFinished(AWorker: TnbSFTPTransferWorker;
   const AError: string);
 begin
-  if AWorker <> FWorker then Exit;
+  if FClosing or (AWorker <> FWorker) then Exit;
+  FFiles := AWorker.FFiles;
   FLastSkippedSpecialFileCount := AWorker.SkippedSpecialFileCount;
   FWorker := nil;
   FPhase := tpIdle;
@@ -1722,4 +1748,8 @@ begin
     FOnProgress(Self, FPhase, ADone, ATotal);
 end;
 
+initialization
+  SummaryLock := TCriticalSection.Create;
+finalization
+  SummaryLock.Free;
 end.

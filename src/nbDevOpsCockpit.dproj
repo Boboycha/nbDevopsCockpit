@@ -209,6 +209,7 @@
         <DCCReference Include="nbFilePane.Controls.pas"/>
         <DCCReference Include="nbSFTPClient.pas"/>
         <DCCReference Include="nbSFTPTransfer.pas"/>
+        <DCCReference Include="nbSFTPTransfer.Queue.pas"/>
         <DCCReference Include="nbFilePane.pas"/>
         <DCCReference Include="ModernSSHClient.pas"/>
         <DCCReference Include="nbSSH.TunnelManager.pas"/>

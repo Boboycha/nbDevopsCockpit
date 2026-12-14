@@ -45,6 +45,7 @@ contains
   nbFilePane.Controls in 'nbFilePane.Controls.pas',
   nbSFTPClient in 'nbSFTPClient.pas',
   nbSFTPTransfer in 'nbSFTPTransfer.pas',
+  nbSFTPTransfer.Queue in 'nbSFTPTransfer.Queue.pas',
   nbFilePane in 'nbFilePane.pas',
   ModernSSHClient in 'ModernSSHClient.pas',
   nbSSH.TunnelManager in 'nbSSH.TunnelManager.pas',

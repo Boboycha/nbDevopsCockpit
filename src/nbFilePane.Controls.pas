@@ -21,7 +21,7 @@ const
 
   FILE_ROW_HEIGHT      = 42;
   FILE_HEADER_HEIGHT   = 34;
-  FILE_COL_DATE_WIDTH  = 104;
+  FILE_COL_DATE_WIDTH  = 136;
   FILE_COL_SIZE_WIDTH  = 74;
   FILE_COL_KIND_WIDTH  = 92;
   FILE_MUTED_TEXT      = TAlphaColor($FF78949B);
@@ -105,7 +105,7 @@ function FormatFileModified(ADate: TDateTime): string;
 begin
   if ADate <= 0 then
     Exit('');
-  Result := FormatDateTime('m/d/yyyy, h:nn AM/PM', ADate);
+  Result := FormatDateTime('dd.mm.yyyy hh":"nn', ADate);
 end;
 
 function FormatFilePermissions(APermissions: Cardinal; AIsDir: Boolean): string;

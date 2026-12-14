@@ -33,6 +33,8 @@ type
     FPane: TnbFilePane;
     FMouseShift: TShiftState;
   protected
+    procedure MouseWheel(Shift: TShiftState; WheelDelta: Integer;
+      var Handled: Boolean); override;
     procedure DoItemClick(const AItemIndex: Integer); override;
     procedure DoItemDoubleClick(const AItemIndex: Integer); override;
     procedure MouseDown(Button: TMouseButton; Shift: TShiftState;
@@ -69,8 +71,8 @@ type
     FBreadcrumbBar: TFlowLayout;
     FBreadcrumbPaths: TArray<string>;
     FHistoryButton: TnbToolButton;
-    FHistoryPopup: TPopup;
-    FHistoryPopupBg: TRectangle;
+    FHistoryOverlay: TLayout;
+    FHistoryPanel: TRectangle;
     FHistoryList: TVertScrollBox;
     FPathHistory: TList<string>;
     FListHost: TRectangle;
@@ -142,7 +144,6 @@ type
     procedure SetDropIndicatorVisible(AVisible: Boolean);
     procedure SelectIndex(AIndex: Integer);
     procedure EnsureSelectedVisible;
-    procedure UpdateScrollThumb;
     procedure FillList;
     procedure SortEntries;
     procedure UpdateHeaderCaptions;
@@ -180,6 +181,8 @@ type
     procedure HandleBreadcrumbClick(Sender: TObject);
     procedure AddHistoryPath(const APath: string);
     procedure UpdateHistoryButton;
+    procedure CloseHistory(Sender: TObject);
+    procedure HistoryHover(Sender: TObject);
     procedure ShowHistoryMenu(Sender: TObject);
     procedure HandleHistoryItemClick(Sender: TObject);
     class procedure SplitPathSegments(const APath: string;
@@ -192,6 +195,7 @@ type
     procedure SetToolbarVisible(AValue: Boolean);
     procedure ApplyStyleLookups;
   protected
+    procedure DoExit; override;
     procedure KeyDown(var Key: Word; var KeyChar: WideChar;
       Shift: TShiftState); override;
   public
@@ -317,6 +321,18 @@ begin
     FPane.HandleListMouseMove(Shift, X, Y);
 end;
 
+procedure TnbFileListView.MouseWheel(Shift: TShiftState; WheelDelta: Integer;
+  var Handled: Boolean);
+begin
+  var Previous := ScrollY;
+  inherited;
+  // Keep horizontal scrolling and other wheel consumers in UniListView.
+  if ScrollY > Previous then
+    ScrollY := (Floor(Previous / ListRowHeight + 0.001) + 1) * ListRowHeight
+  else if ScrollY < Previous then
+    ScrollY := (Ceil(Previous / ListRowHeight - 0.001) - 1) * ListRowHeight;
+end;
+
 procedure TnbFileListView.MouseUp(Button: TMouseButton; Shift: TShiftState;
   X, Y: Single);
 var
@@ -338,6 +354,8 @@ begin
   if FPane <> nil then
     FPane.HandleListMouseUp(Button, Shift, X, Y);
   inherited;
+  if Button = TMouseButton.mbLeft then
+    ScrollY := Round(ScrollY / ListRowHeight) * ListRowHeight;
 end;
 { TnbFilePane }
 
@@ -595,34 +613,32 @@ begin
   FHistoryButton.OnClick := ShowHistoryMenu;
   FButtons.Add(FHistoryButton);
 
-  FHistoryPopup := TPopup.Create(Self);
-  MarkInternalControl(FHistoryPopup);
-  FHistoryPopup.Parent := FHistoryButton;
-  FHistoryPopup.PlacementTarget := FHistoryButton;
-  FHistoryPopup.Placement := TPlacement.Bottom;
-  FHistoryPopup.Stored := False;
-  FHistoryPopup.Locked := True;
-  FHistoryPopup.DragWithParent := True;
-  FHistoryPopup.HideWhenPlacementTargetInvisible := True;
+  FHistoryOverlay := TLayout.Create(Self);
+  MarkInternalControl(FHistoryOverlay);
+  FHistoryOverlay.Visible := False;
+  FHistoryOverlay.Align := TAlignLayout.Contents;
+  FHistoryOverlay.HitTest := True;
+  FHistoryOverlay.OnClick := CloseHistory;
 
-  FHistoryPopupBg := TRectangle.Create(FHistoryPopup);
-  MarkInternalControl(FHistoryPopupBg);
-  FHistoryPopupBg.Parent := FHistoryPopup;
-  FHistoryPopupBg.Align := TAlignLayout.Client;
-  FHistoryPopupBg.Fill.Kind := TBrushKind.Solid;
-  FHistoryPopupBg.Fill.Color := FColSurface;
-  FHistoryPopupBg.Stroke.Kind := TBrushKind.Solid;
-  FHistoryPopupBg.Stroke.Color := FColBorder;
-  FHistoryPopupBg.Stroke.Thickness := 1;
-  FHistoryPopupBg.XRadius := 4;
-  FHistoryPopupBg.YRadius := 4;
-  FHistoryPopupBg.HitTest := True;
+  FHistoryPanel := TRectangle.Create(FHistoryOverlay);
+  MarkInternalControl(FHistoryPanel);
+  FHistoryPanel.Parent := FHistoryOverlay;
+  FHistoryPanel.ClipChildren := True;
+  FHistoryPanel.Fill.Kind := TBrushKind.Solid;
+  FHistoryPanel.Fill.Color := FColSurface;
+  FHistoryPanel.Stroke.Kind := TBrushKind.Solid;
+  FHistoryPanel.Stroke.Color := FColBorder;
+  FHistoryPanel.Stroke.Thickness := 1;
+  FHistoryPanel.XRadius := 4;
+  FHistoryPanel.YRadius := 4;
+  FHistoryPanel.HitTest := True;
 
-  FHistoryList := TVertScrollBox.Create(FHistoryPopupBg);
+  FHistoryList := TVertScrollBox.Create(FHistoryPanel);
   MarkInternalControl(FHistoryList);
-  FHistoryList.Parent := FHistoryPopupBg;
+  FHistoryList.Parent := FHistoryPanel;
   FHistoryList.Align := TAlignLayout.Client;
   FHistoryList.Margins.Rect := RectF(1, 1, 1, 1);
+  FHistoryList.CanFocus := False;
   FHistoryList.ShowScrollBars := True;
   FHistoryList.AutoHide := True;
   UpdateHistoryButton;
@@ -633,6 +649,7 @@ begin
   FListHost.Align := TAlignLayout.Client;
   FListHost.Margins.Rect := RectF(0, 0, 0, 0);
   FListHost.ClipChildren := True;
+  FHistoryOverlay.Parent := FListHost;
   FListHost.HitTest := True;
   FListHost.Fill.Kind := TBrushKind.Solid;
   FListHost.Fill.Color := FColBg;
@@ -652,7 +669,8 @@ begin
   FList.FPane := Self;
   FList.Parent := FListHost;
   FList.Align := TAlignLayout.Client;
-  FList.Margins.Rect := RectF(0, 0, 0, 0);
+  // Keep the opaque list inside the host stroke on all four sides.
+  FList.Margins.Rect := RectF(1, 1, 1, 1);
   FList.ViewMode := uvmList;
   FList.PanMode := upmTouch;
   FList.ListHeaderHeight := 36;
@@ -700,7 +718,7 @@ begin
     Caption := FColumnModifiedCaption;
     WidthMode := ucwmFixed;
     Width := FILE_COL_DATE_WIDTH;
-    Alignment := TTextAlign.Trailing;
+    Alignment := TTextAlign.Leading;
     Sortable := False;
   end;
 
@@ -872,14 +890,18 @@ begin
   Refresh;
 end;
 
-procedure TnbFilePane.UpdateScrollThumb;
-begin
-  (* Native TVertScrollBox scrollbars are styled by FMX. *)
-end;
-
 procedure TnbFilePane.HandleListResize(Sender: TObject);
+const
+  TargetHeight = 34;
 begin
-  UpdateScrollThumb;
+  CloseHistory(Self);
+  // Fit whole rows even when the scrollbar is at its lower limit.
+  var Body := FList.Height - FList.ListHeaderHeight;
+  if Body < 18 then Exit;
+  var First := Round(FList.ScrollY / FList.ListRowHeight);
+  var Count := Max(1, Round(Body / TargetHeight));
+  FList.ListRowHeight := Body / Count;
+  FList.ScrollY := Min(First, Max(0, FList.Items.Count - Count)) * FList.ListRowHeight;
 end;
 
 procedure TnbFilePane.SelectIndex(AIndex: Integer);
@@ -912,6 +934,9 @@ begin
     Exit;
   if ItemIndex >= FList.Items.Count then Exit;
   FList.ScrollToItem(ItemIndex);
+  // ScrollToItem checks the control edge, including the fixed header.
+  if ItemIndex * FList.ListRowHeight < FList.ScrollY then
+    FList.ScrollY := ItemIndex * FList.ListRowHeight;
 end;
 
 procedure TnbFilePane.KeyDown(var Key: Word; var KeyChar: WideChar;
@@ -920,6 +945,15 @@ var
   Entry: TnbFileEntry;
 begin
   inherited;
+  if FHistoryOverlay.Visible then
+  begin
+    CloseHistory(Self);
+    if Key = vkEscape then
+    begin
+      Key := 0;
+      Exit;
+    end;
+  end;
   case Key of
     vkUp:
       begin
@@ -932,7 +966,7 @@ begin
           FSelectedIndex := PARENT_ENTRY_TAG;
           UpdateRowSelection;
           if FList <> nil then
-            FList.ScrollToItem(0);
+            FList.ScrollY := 0;
         end
         else
           SelectIndex(FSelectedIndex - 1);
@@ -1798,21 +1832,38 @@ begin
   if FHistoryButton = nil then
     Exit;
   HasHistory := (FPathHistory <> nil) and (FPathHistory.Count > 1);
+  CloseHistory(Self);
   FHistoryButton.Enabled := HasHistory;
   if HasHistory then
     FHistoryButton.Opacity := 1
   else
-  begin
     FHistoryButton.Opacity := 0.45;
-    if FHistoryPopup <> nil then
-      FHistoryPopup.IsOpen := False;
-  end;
+end;
+
+procedure TnbFilePane.CloseHistory(Sender: TObject);
+begin
+  if FHistoryOverlay <> nil then
+    FHistoryOverlay.Visible := False;
+end;
+
+procedure TnbFilePane.DoExit;
+begin
+  CloseHistory(Self);
+  inherited;
+end;
+
+procedure TnbFilePane.HistoryHover(Sender: TObject);
+begin
+  var Row := TRectangle(Sender);
+  if Row.IsMouseOver or (Row.TagString = FPath) then
+    Row.Fill.Color := FSelectionColor
+  else
+    Row.Fill.Color := FColSurface;
 end;
 
 procedure TnbFilePane.ShowHistoryMenu(Sender: TObject);
 const
   ITEM_H = 28;
-  POPUP_MIN_W = 260;
   POPUP_MAX_W = 460;
   POPUP_MAX_H = 220;
 var
@@ -1823,16 +1874,24 @@ var
   Content: TScrollContent;
   PathText: string;
 begin
-  if (FHistoryPopup = nil) or (FHistoryList = nil) or
+  if (FHistoryOverlay = nil) or (FHistoryList = nil) or
     (FPathHistory = nil) or (FPathHistory.Count = 0) then
     Exit;
 
-  if FHistoryPopup.IsOpen then
+  if FHistoryOverlay.Visible then
   begin
-    FHistoryPopup.IsOpen := False;
+    FHistoryOverlay.Visible := False;
     Exit;
   end;
 
+  var W := Min(POPUP_MAX_W, FListHost.Width - 8);
+  var H := Min(FListHost.Height - 4, Min(POPUP_MAX_H, FPathHistory.Count * ITEM_H + 2));
+  if (W <= 0) or (H <= 0) then Exit;
+  FHistoryPanel.SetBounds(FListHost.Width - W - 4, 1, W, H);
+  if CanFocus then SetFocus;
+  FHistoryOverlay.BringToFront;
+  FHistoryOverlay.Visible := True;
+  FHistoryList.ApplyStyleLookup;
   Content := FHistoryList.Content;
   if Content <> nil then
     while Content.ChildrenCount > 0 do
@@ -1845,7 +1904,7 @@ begin
 
     Row := TRectangle.Create(FHistoryList);
     MarkInternalControl(Row);
-    Row.Parent := FHistoryList;
+    Row.Parent := Content;
     Row.Position.Y := RowTop;
     Row.Align := TAlignLayout.Top;
     Row.Height := ITEM_H;
@@ -1854,7 +1913,10 @@ begin
     Row.Stroke.Kind := TBrushKind.None;
     Row.HitTest := True;
     Row.Cursor := crHandPoint;
-    Row.Tag := I;
+    Row.TagString := PathText;
+    Row.OnMouseEnter := HistoryHover;
+    Row.OnMouseLeave := HistoryHover;
+    HistoryHover(Row);
     Row.OnClick := HandleHistoryItemClick;
 
     Lbl := TLabel.Create(Row);
@@ -1863,7 +1925,10 @@ begin
     Lbl.Align := TAlignLayout.Client;
     Lbl.Margins.Rect := RectF(9, 0, 9, 0);
     Lbl.HitTest := False;
+    Lbl.WordWrap := False;
     Lbl.Text := PathText;
+    Row.Hint := PathText;
+    Row.ShowHint := True;
     Lbl.StyledSettings :=
       Lbl.StyledSettings - [TStyledSetting.FontColor, TStyledSetting.Size];
     Lbl.TextSettings.Font.Size := 12;
@@ -1876,25 +1941,13 @@ begin
   end;
 
   FHistoryList.ViewportPosition := PointF(0, 0);
-  FHistoryPopup.Width := EnsureRange(Width - 24, POPUP_MIN_W, POPUP_MAX_W);
-  FHistoryPopup.Height := Min(POPUP_MAX_H, Max(ITEM_H + 2, RowTop + 2));
-  FHistoryPopup.PlacementTarget := FHistoryButton;
-  FHistoryPopup.IsOpen := True;
 end;
 
 procedure TnbFilePane.HandleHistoryItemClick(Sender: TObject);
-var
-  Idx: Integer;
 begin
-  if not (Sender is TControl) or (FPathHistory = nil) then
-    Exit;
-  Idx := TControl(Sender).Tag;
-  if (Idx >= 0) and (Idx < FPathHistory.Count) then
-  begin
-    if FHistoryPopup <> nil then
-      FHistoryPopup.IsOpen := False;
-    Navigate(FPathHistory[Idx]);
-  end;
+  var Path := TControl(Sender).TagString;
+  CloseHistory(Self);
+  if Path <> FPath then Navigate(Path);
 end;
 
 procedure TnbFilePane.ApplyColors(ABg, ASurface, ABorder, AText,
@@ -1930,10 +1983,10 @@ begin
     FBreadcrumbBg.Stroke.Color := ABorder;
     RebuildBreadcrumbs(FPath);
   end;
-  if FHistoryPopupBg <> nil then
+  if FHistoryPanel <> nil then
   begin
-    FHistoryPopupBg.Fill.Color := ASurface;
-    FHistoryPopupBg.Stroke.Color := ABorder;
+    FHistoryPanel.Fill.Color := ASurface;
+    FHistoryPanel.Stroke.Color := ABorder;
   end;
   if FListHost <> nil then
   begin
