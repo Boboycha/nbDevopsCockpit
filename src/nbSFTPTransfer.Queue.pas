@@ -16,6 +16,7 @@ type
     FState: TnbJobState;
     FName, FError: string;
     FPercent, FChildren, FRemaining, FFailed, FCancelled: Integer;
+    FActivePercentSum: Int64;
     function GetPercent: Integer;
   public
     property Name: string read FName;
@@ -76,7 +77,8 @@ uses System.Math, System.IOUtils;
 function TnbQueueItem.GetPercent: Integer;
 begin
   if FChildren > 0 then
-    Result := Round(100.0 * (FChildren - FRemaining - FFailed - FCancelled) / FChildren)
+    Result := (Int64(100) * (FChildren - FRemaining - FFailed - FCancelled) +
+      FActivePercentSum) div FChildren
   else
     Result := FPercent;
 end;
@@ -253,6 +255,7 @@ begin
   var P := EnsureRange(Round(Done / Total * 100),0,99);
   if Item.FPercent <> P then
   begin
+    if Item.Parent <> nil then Inc(Item.Parent.FActivePercentSum, P - Item.FPercent);
     Item.FPercent := P;
     Inc(FRevision);
   end;
@@ -260,6 +263,8 @@ end;
 
 procedure TnbTransferQueue.Resolve(Item: TnbQueueItem; State: TnbJobState; const Error: string);
 begin
+  // Once resolved, the child contributes via the completion counters only.
+  if Item.Parent <> nil then Dec(Item.Parent.FActivePercentSum, Item.FPercent);
   Item.FState := State;
   Item.FError := Error;
   if State = jsDone then Item.FPercent := 100;
